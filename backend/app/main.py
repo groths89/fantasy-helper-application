@@ -1,8 +1,8 @@
-import json
-import time
+import contextlib
 import datetime
+import secrets
 
-from fastapi import FastAPI, HTTPException, UploadFile, File, APIRouter, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, UploadFile, File, APIRouter, Query, Request
 import logging
 import sys
 from fastapi.middleware.cors import CORSMiddleware
@@ -21,20 +21,36 @@ from dotenv import load_dotenv
 load_dotenv()
 
 # Import from the apps logic
-from app.auth import yahoo_client, save_token, get_token, get_valid_token, TOKEN_FILE
+from app import alerts, yahoo
+from app.auth import MOCK_USER, TOKEN_FILE, claim_owner, is_signed_in, require_login, save_token, token_for, yahoo_client
+from app.config import BUNDLED_DATA_DIR, FRONTEND_URL, IS_PROD, YAHOO_REDIRECT_URI, baseball_today, state_path
 from app.engine.sgp import engine
-from app.engine.projections import fetch_2026_projections
+from app.engine.projections import fetch_projections
 from app.engine.statcast import get_anti_tilt_metrics
 from app.engine.ai_assistant import generate_recommendations, generate_lineup_recommendations
-from app.engine.points_calc import PointsEngine
+from app.engine.points_calc import points_engine
 from app.logging_service import get_bot_logs
-
-
-points_engine = PointsEngine()
+from app.mlb_data import find_mlb_id, normalize_name, normalize_team
+from app.planner_routes import build_owner_plan, router as planner_router
 
 router = APIRouter()
 
-app = FastAPI(title="Fantasy Baseball Helper API")
+@contextlib.asynccontextmanager
+async def lifespan(_app):
+    """Run the lineup checker alongside the API (one worker, so one checker)."""
+    task = asyncio.create_task(alerts.scheduler(build_owner_plan)) if alerts.CHECK_MINUTES > 0 else None
+    yield
+    if task:
+        task.cancel()
+
+app = FastAPI(
+    title="Fantasy Baseball Helper API",
+    lifespan=lifespan,
+    dependencies=[Depends(require_login)],
+    docs_url=None if IS_PROD else "/docs",
+    redoc_url=None,
+    openapi_url=None if IS_PROD else "/openapi.json",
+)
 
 # --- Logging Configuration ---
 logging.basicConfig(
@@ -44,29 +60,26 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(BASE_DIR, 'data')
-
-is_prod = os.getenv("ENVIRONMENT") == "production"
+is_prod = IS_PROD
+SECRET_KEY = os.getenv("SECRET_KEY")
+if not SECRET_KEY:
+    # With a publicly known key, anyone could forge a signed-in session.
+    if is_prod:
+        raise RuntimeError("SECRET_KEY must be set in production (try: openssl rand -hex 32).")
+    SECRET_KEY = "local-development-only"
 
 app.add_middleware(
     SessionMiddleware, 
-    secret_key=os.getenv("SECRET_KEY", "a-very-secret-key-change-me"),
+    secret_key=SECRET_KEY,
     https_only=is_prod,
-    same_site="none" if is_prod else "lax",
-    domain=".gregsfantasyhelper.solutions" if is_prod else None,
+    same_site="lax",
+    max_age=30 * 24 * 3600,
     path="/"
 )
 
 # --- CORS Setup ---
-# Essential for React Frontend to talk to this API
-origins = [
-    # The Frontend Production URLs
-    "http://gregsfantasyhelper.solutions",
-    "https://gregsfantasyhelper.solutions",
-    "http://dock.gregsfantasyhelper.solutions",
-    
-    # Development URLs
+# Only needed in development: in production the UI and API share one hostname
+origins = [] if is_prod else [
     "http://localhost:5173", 
     "http://localhost:3000",
     "http://localhost",
@@ -156,11 +169,7 @@ async def get_scoring_settings():
 async def update_scoring_settings(settings: Dict[str, Dict[str, float]]):
     """Update scoring weights."""
     try:
-        os.makedirs(DATA_DIR, exist_ok=True)
-        with open(os.path.join(DATA_DIR, 'scoring_settings.json'), 'w') as f:
-            json.dump(settings, f, indent=2)
-        
-        points_engine.load_settings() # Reload immediately
+        points_engine.save_settings(settings)
         return {"message": "Scoring settings updated successfully."}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -173,40 +182,12 @@ async def get_automation_logs(limit: int = Query(50, ge=1, le=500)):
     """
     return get_bot_logs(limit)
 
-@router.post("/bot/run", tags=["bot"])
-async def run_bot_manually():
-    """
-    Kicks off the daily_bot script as a background process.
-    """
-    try:
-        # Runs the script exactly how the Cron would
-        process = await asyncio.create_subprocess_exec(
-            'python', '/app/automation/daily_bot.py',
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE
-        )
-        return {"status": "Automation started", "pid": process.pid}
-    except Exception as e:
-        return {"status": "Error", "message": str(e)}
-        
 def _calculate_dataframe_points(df: pd.DataFrame) -> pd.DataFrame:
     """Calculates H2H points for a dataframe of players."""
     def calculate_points(row):
         points = 0
-        # Pitching
         if row.get('IP', 0) > 0:
-            pitching_points = 0
-            pitching_points += row.get('IP', 0) * 3
-            pitching_points += row.get('SO', 0) * 1
-            pitching_points += row.get('W', 0) * 7
-            pitching_points += row.get('L', 0) * -5
-            pitching_points += row.get('SV', 0) * 7
-            pitching_points += row.get('HLD', 0) * 5
-            pitching_points += row.get('ER', 0) * -2
-            pitching_points += row.get('H_allowed', 0) * -1
-            pitching_points += row.get('BB_allowed', 0) * -1
-            points += pitching_points
-        # Hitting (uses PointsEngine for complex hitter logic if available, or simple here)
+            points += points_engine.calculate_pitcher_points(row)
         if row.get('AB', 0) > 0:
             points += points_engine.calculate_hitter_points(row)
         return points
@@ -255,15 +236,16 @@ async def get_rankings(scoring: str = 'h2h', skip: int = 0, limit: int = 5000):
   Supports pagination with `skip` and `limit`.
   """
   try:
-    df = fetch_2026_projections()
+    df = fetch_projections()
     
     if scoring == 'h2h':
         # Calculate Total Points first
         df = _calculate_dataframe_points(df)
         
         # Then calculate VORP (Value Over Replacement)
+        levels = points_engine.replacement_levels(df, int(os.getenv("LEAGUE_TEAMS", "9")))
         df['vorp'] = df.apply(
-            lambda x: points_engine.calculate_vorp(x['total_points'], x.get('position', 'Util')), 
+            lambda x: points_engine.calculate_vorp(x['total_points'], x.get('position', 'Util'), levels),
             axis=1
         )
         sort_col = 'vorp'
@@ -331,29 +313,15 @@ async def get_ai_recommendations(request: RecommendationRequest):
 @app.get("/api/v1/draft/live")
 async def get_live_draft(request: Request, team_key: Optional[str] = Query(None)):
     """Fetches live draft results from Yahoo and maps them to our player data."""
-    token = await get_valid_token()
-    if not token:
-        token = request.session.get("yahoo_token")
-    if not token:
-        raise HTTPException(status_code=401, detail="No Yahoo Token found.")
+    token = await token_for(request)
         
     async with httpx.AsyncClient(headers={"Authorization": f"Bearer {token['access_token']}"}, params={"format": "json"}) as client:
         try:
             # 1. Discovery (Find Team & League)
             my_team_key = team_key
             if not my_team_key:
-                # Quick fetch to find team key if not provided
-                user_games_url = "https://fantasysports.yahooapis.com/fantasy/v2/users;use_login=1/games;game_keys=mlb/teams"
-                res = await client.get(user_games_url)
-                if res.status_code == 200:
-                    data = res.json()
-                    try:
-                        team_wrapper = data['fantasy_content']['users']['0']['user'][1]['games']['0']['game'][1]['teams']['0']['team'][0]
-                        my_team = _parse_yahoo_resource(team_wrapper)
-                        my_team_key = my_team['team_key']
-                    except (KeyError, IndexError):
-                        pass
-            
+                my_team_key = await yahoo.discover_team_key(client)
+
             if not my_team_key:
                  # Return empty if we can't find a team (maybe draft hasn't started or context missing)
                  return []
@@ -371,14 +339,13 @@ async def get_live_draft(request: Request, team_key: Optional[str] = Query(None)
             
             results = []
             if isinstance(dr_node, dict) and 'count' in dr_node:
-                # Load projections for lookup
-                projections_df = fetch_2026_projections()
-                player_map = {}
-                if not projections_df.empty:
-                    for _, row in projections_df.iterrows():
-                        player_map[safe_int(row['id'])] = row.to_dict()
+                # Yahoo IDs differ from ours, so picks are matched to projections by name
+                projections_df = fetch_projections()
+                by_name = {}
+                for row in projections_df.to_dict(orient='records'):
+                    by_name.setdefault(normalize_name(row['name']), []).append(row)
 
-                # 1. Identify valid draft picks and find missing players
+                # 1. Identify valid draft picks and collect the players to look up
                 draft_items = []
                 missing_keys = []
 
@@ -390,10 +357,9 @@ async def get_live_draft(request: Request, team_key: Optional[str] = Query(None)
                     if p_key:
                         p_id = safe_int(p_key.split('.p.')[-1])
                         draft_items.append((pick_wrapper, p_id))
-                        if p_id not in player_map:
-                            missing_keys.append(p_key)
+                        missing_keys.append(p_key)
 
-                # 2. Batch fetch missing players from Yahoo (25 keys max per request)
+                # 2. Batch fetch player details from Yahoo (25 keys max per request)
                 fetched_players = {}
                 if missing_keys:
                     unique_keys = list(set(missing_keys))
@@ -423,8 +389,13 @@ async def get_live_draft(request: Request, team_key: Optional[str] = Query(None)
 
                 # 3. Build final result list
                 for pick_wrapper, p_id in draft_items:
-                    # Try local map, then fetched Yahoo data, then fallback
-                    player_details = player_map.get(p_id) or fetched_players.get(p_id)
+                    # Prefer our projection row, then Yahoo's details, then a fallback
+                    player_details = fetched_players.get(p_id)
+                    if player_details:
+                        rows = by_name.get(normalize_name(player_details['name']), [])
+                        same_team = [r for r in rows if normalize_team(r['team']) == normalize_team(player_details['team'])]
+                        if same_team or len(rows) == 1:
+                            player_details = (same_team or rows)[0]
                     
                     if not player_details:
                         player_details = { "id": p_id, "name": "Unknown Player", "position": "Bench", "team": "UNK" }
@@ -469,8 +440,7 @@ async def upload_projections(player_type: str, file: UploadFile = File(...)):
 
   try:
     file_name = "hitter_projections.csv" if player_type == "hitters" else "pitcher_projections.csv"
-    csv_path = os.path.join(DATA_DIR, file_name)
-    os.makedirs(DATA_DIR, exist_ok=True)
+    csv_path = state_path(file_name, BUNDLED_DATA_DIR)
 
     with open(csv_path, "wb") as buffer:
         buffer.write(contents)
@@ -490,11 +460,10 @@ async def get_player_anti_tilt(player_id: int):
     raise HTTPException(status_code=404, detail="Player not found")
   return metrics
 
-default_redirect_uri = "https://api.gregsfantasyhelper.solutions/auth/yahoo/callback" if is_prod else "http://localhost:8000/auth/yahoo/callback"
-YAHOO_REDIRECT_URI = os.getenv("YAHOO_REDIRECT_URI", default_redirect_uri)
-
 @app.get("/auth/yahoo")
-async def yahoo_login():
+async def yahoo_login(request: Request):
+    # Yahoo echoes `state` back, proving the callback belongs to this browser
+    state = request.session["oauth_state"] = secrets.token_urlsafe(24)
     scope = "fspt-r" 
     encoded_redirect_uri = urllib.parse.quote(YAHOO_REDIRECT_URI)
     
@@ -504,11 +473,12 @@ async def yahoo_login():
         f"&redirect_uri={encoded_redirect_uri}"
         f"&response_type=code"
         f"&scope={scope}"
+        f"&state={state}"
     )
     return RedirectResponse(authorization_url)
 
 @app.get("/auth/yahoo/callback")
-async def yahoo_callback(request: Request, code: str = None, error: str = None):
+async def yahoo_callback(request: Request, code: str = None, error: str = None, state: str = None):
     # If Yahoo sent an error (like invalid_scope), catch it here!
     if error:
         return {
@@ -520,89 +490,48 @@ async def yahoo_callback(request: Request, code: str = None, error: str = None):
     if not code:
         raise HTTPException(status_code=400, detail="No code or error received")
 
-    # 1. Exchange the code for a token (Just like your script did)
+    expected_state = request.session.pop("oauth_state", None)
+    if not expected_state or not state or not secrets.compare_digest(state, expected_state):
+        raise HTTPException(status_code=400, detail="Sign-in expired. Please start again from the app.")
+
+    # 1. Exchange the code for a token
     token = await yahoo_client.get_access_token(
         code=code, 
         redirect_uri=YAHOO_REDIRECT_URI # Must match what you sent in /auth/yahoo
     )
 
-    # 2. Save it so the Daily Bot can see it
-    save_token(token)
+    # 2. Only the owner's account may use this install
+    async with httpx.AsyncClient(headers={"Authorization": f"Bearer {token['access_token']}"}, params={"format": "json"}) as client:
+        guid = await yahoo.fetch_guid(client)
+    if not claim_owner(guid):
+        raise HTTPException(status_code=403, detail="This app is linked to a different Yahoo account.")
 
-    # 3. Create session for the frontend
-    request.session["yahoo_token"] = token
+    # 3. Keep the token on the server (shared with the lineup checker); the browser
+    #    cookie only records who signed in
+    save_token(token)
+    request.session["user"] = guid
 
     # 4. Tell React the user is logged in
     # Redirect back to your frontend dashboard
-    frontend_url = "http://localhost:5173"
-    if os.getenv("FRONTEND_URL"):
-        frontend_url = os.getenv("FRONTEND_URL")
-    elif is_prod or "gregsfantasyhelper.solutions" in YAHOO_REDIRECT_URI:
-        frontend_url = "https://gregsfantasyhelper.solutions"
+    return RedirectResponse(url=f"{FRONTEND_URL}/dashboard?login=success")
 
-    return RedirectResponse(url=f"{frontend_url}/dashboard?login=success")
-
-# NOTE: This is for development and testing only.
-# It allows the UI to be tested without a real Yahoo login.
-# In a production environment, this endpoint should be disabled.
 @app.get("/auth/yahoo/mock")
 async def yahoo_mock_login(request: Request):
-    """Mocks a Yahoo login for development."""
-    # Create a fake token. The content doesn't matter much for the UI,
-    # as long as it exists.
-    mock_token = {
-        "access_token": "mock_access_token",
-        "token_type": "bearer",
-        "expires_in": 3600, # 1 hour
-        "expires_at": time.time() + 3600,
-        "refresh_token": "mock_refresh_token",
-        "scope": "fspt-r",
-    }
-    save_token(mock_token)
-        
-    request.session["yahoo_token"] = mock_token
-    
-    # Redirect user back to the frontend dashboard
-    default_frontend_url = "https://gregsfantasyhelper.solutions" if is_prod else "http://localhost:5173"
-    frontend_url = os.getenv("FRONTEND_URL", default_frontend_url)
-    return RedirectResponse(url=f"{frontend_url}/")
+    """Signs in to the built-in demo league. Development only."""
+    if is_prod:
+        raise HTTPException(status_code=404, detail="Not Found")
+    request.session["user"] = MOCK_USER
+    return RedirectResponse(url=f"{FRONTEND_URL}/")
 
 @app.get("/auth/status")
 async def auth_status(request: Request):
-    """Checks if the user is authenticated with Yahoo via session or valid token file."""
-    # Check 1: Is it in the current session?
-    if request.session.get("yahoo_token"):
-        return {"is_connected": True}
-    
-    # Check 2: Does the file exist on the server?
-    possible_paths = ["../automation/token.json", "automation/token.json", "/app/automation/token.json"]
-    for path in possible_paths:
-        if os.path.exists(path):
-            # Optional: You could even validate the token here
-            return {"is_connected": True}
-        
-    return {"is_connected": False}
+    """Whether this browser is signed in."""
+    return {"is_connected": is_signed_in(request)}
 
 @app.get("/auth/logout")
 async def logout(request: Request):
-    """Logs the user out by clearing their session token."""
-    # Clear session
+    """Signs this browser out. The stored Yahoo token stays so lineup alerts keep working."""
     request.session.clear()
-
-    # In a real file-based system, we might delete the file or just empty it.
-    # For now, we will remove files from all possible paths to be safe.
-    possible_paths = ["../automation/token.json", "automation/token.json", "/app/automation/token.json"]
-    if TOKEN_FILE not in possible_paths:
-        possible_paths.append(TOKEN_FILE)
-
-    for path in possible_paths:
-        if os.path.exists(path):
-            try:
-                os.remove(path)
-                print(f"User logged out, token file removed: {path}")
-            except Exception:
-                pass
-                
     return {"message": "Successfully logged out"}
 
 def _parse_yahoo_resource(resource_list):
@@ -703,25 +632,12 @@ async def get_dashboard(
     team_key: Optional[str] = Query(None, description="Yahoo Team Key (e.g. 442.l.12345.t.1)"),
     league_key: Optional[str] = Query(None, description="Yahoo League Key (e.g. 442.l.12345)")
 ):
-    # 1. Ensure we have a valid token (refreshes if needed)
-    token = await get_valid_token()
+    token = await token_for(request)
 
-    if not token:
-        # Fallback to session if file-based token failed
-        token = request.session.get("yahoo_token")
-
-    if not token:
-        raise HTTPException(status_code=401, detail="No Yahoo Token found. Please authenticate via /auth/yahoo.")
-    
-    # Sync valid token to session
-    request.session["yahoo_token"] = token
-    
     # If we're using the mock token, return the mock dashboard data
     if token.get("access_token") == "mock_access_token":
         logger.debug("Using mock access token. Returning mock dashboard data.")
         return await get_dashboard_mock()
-
-    logger.debug(f"Attempting Yahoo API call with token ending in ...{token.get('access_token', '')[-5:]}")
 
     async with httpx.AsyncClient(timeout=10.0,
         headers={"Authorization": f"Bearer {token['access_token']}"},
@@ -733,53 +649,8 @@ async def get_dashboard(
 
             # Discovery logic if keys are not provided
             if not my_team_key:
-                # 1. Get current MLB game key
-                user_games_url = "https://fantasysports.yahooapis.com/fantasy/v2/users;use_login=1/games"
-                res = await client.get(user_games_url)
-                res.raise_for_status()
-                
-                data = res.json()
-                if 'fantasy_content' not in data:
-                    raise HTTPException(status_code=500, detail="Unexpected response format from Yahoo")
+                my_team_key = await yahoo.discover_team_key(client)
 
-                games = data['fantasy_content']['users']['0']['user'][1]['games']
-                
-                mlb_game = None
-                # Yahoo returns 'count' and then keys '0', '1', etc.
-                count = games.get('count', 0)
-                for i in range(safe_int(count)):
-                    game_obj = games[str(i)]['game']
-                    if isinstance(game_obj, list):
-                        game_data = game_obj[0]
-                    elif isinstance(game_obj, dict) and '0' in game_obj:
-                        game_data = game_obj['0']
-                    else:
-                        game_data = game_obj
-                        
-                    if game_data.get('code') == 'mlb' and game_data.get('season') == '2026':
-                        mlb_game = game_data
-                        break
-                
-                if not mlb_game:
-                    raise HTTPException(status_code=404, detail="No 2026 MLB fantasy game found for this user.")
-                game_key = mlb_game['game_key']
-
-                # 2. Get user's team and league key
-                user_teams_url = f"https://fantasysports.yahooapis.com/fantasy/v2/users;use_login=1/games;game_keys={game_key}/teams"
-                res = await client.get(user_teams_url)
-                res.raise_for_status()
-                
-                team_list_raw = res.json()['fantasy_content']['users']['0']['user'][1]['games']['0']['game'][1]['teams']
-                
-                if safe_int(team_list_raw.get('count', 0)) == 0:
-                    raise HTTPException(status_code=404, detail="No teams found in the 2026 season.")
-
-                # Default to the first team found
-                my_team_raw = team_list_raw['0']['team'][0]
-                my_team = _parse_yahoo_resource(my_team_raw)
-                my_team_key = my_team['team_key']
-                my_league_key = my_team.get('league_key')
-            
             # If we have a team key but no league key (passed via param), derive it
             if not my_league_key and my_team_key:
                 # Standard format: {game}.l.{league}.t.{team}
@@ -1029,8 +900,9 @@ async def get_dashboard(
                         my_roster_player_names.append(player_data['name']['full'])
                         my_roster_players.append({
                             'name': player_data['name']['full'],
-                            'team': player_data.get('editorial_team_abbr', '').upper(),
-                            'player_id': player_data.get('player_id'),
+                            'team': normalize_team(player_data.get('editorial_team_abbr')),
+                            # MLB's ID, which the Statcast lookups need (not Yahoo's)
+                            'player_id': find_mlb_id(player_data['name']['full'], player_data.get('editorial_team_abbr')),
                             'display_position': player_data.get('display_position') or ''
                         })
 
@@ -1050,14 +922,14 @@ async def get_dashboard(
                                     opp_roster_names.append(p['name']['full'])
                     
                     if my_roster_player_names and opp_roster_names:
-                        projections = fetch_2026_projections()
+                        projections = fetch_projections()
                         
                         # Calculate "Rest of Week" factor
                         # 0 = Monday, 6 = Sunday. 
                         # Remaining days = 7 - current_day_index (roughly)
                         # If today is Monday (0), 7 days remain. If Sunday (6), 1 day remains.
                         # We normalize by 26 weeks in a season.
-                        current_day = datetime.datetime.now().weekday()
+                        current_day = baseball_today().weekday()
                         days_remaining = 7 - current_day
                         # Factor = (Season_Points / 26 weeks) * (Days_Remaining / 7 days)
                         #        = Season_Points * (Days_Remaining / 182)
@@ -1138,7 +1010,7 @@ async def get_dashboard(
                                 p_wrapper = fa_data[str(i)]['player'][0]
                                 p_meta = _parse_yahoo_resource(p_wrapper)
                                 p_name = p_meta.get('name', {}).get('full', 'Unknown')
-                                p_id = p_meta.get('player_id')
+                                p_id = find_mlb_id(p_name, p_meta.get('editorial_team_abbr'))
                                 recommendations.append({
                                     "type": "suggestion",
                                     "message": f"Waiver Wire Gem: {p_name} is available in your league.",
@@ -1153,9 +1025,9 @@ async def get_dashboard(
                 # 1. Fetch Schedule for today
                 schedule_map = {}
                 try:
-                    today_str = datetime.datetime.now().strftime('%Y-%m-%d')
+                    today_str = baseball_today().isoformat()
                     # Hydrate with probablePitcher to get starting pitching info
-                    sch_url = f"https://statsapi.mlb.com/api/v1/schedule/games/?sportId=1&date={today_str}&hydrate=probablePitcher"
+                    sch_url = f"https://statsapi.mlb.com/api/v1/schedule/games/?sportId=1&date={today_str}&hydrate=team,probablePitcher"
                     sch_res = await client.get(sch_url)
                     if sch_res.status_code == 200:
                         data = sch_res.json()
@@ -1171,8 +1043,8 @@ async def get_dashboard(
                             if not isinstance(g, dict): continue
                             home_data = g['teams']['home']
                             away_data = g['teams']['away']
-                            home = home_data['team'].get('abbreviation')
-                            away = away_data['team'].get('abbreviation')
+                            home = normalize_team(home_data['team'].get('abbreviation'))
+                            away = normalize_team(away_data['team'].get('abbreviation'))
                             
                             # Safe access for probablePitcher
                             prob_home = home_data.get('probablePitcher')
@@ -1191,13 +1063,15 @@ async def get_dashboard(
                 anti_tilt_map = {}
                 for p in my_roster_players:
                     try:
-                        pid = safe_int(p['player_id'])
+                        pid = p['player_id']
+                        if not pid:
+                            continue
                         # We prioritize Pitchers for start/sit advice as it's more critical
                         is_pitcher = any(x in p['display_position'] for x in ['SP', 'RP', 'P'])
                         
                         # Always fetch for pitchers, fetch for hitters if we have capacity (limiting to first 5 hitters to save time/calls)
                         if is_pitcher or len(anti_tilt_map) < 8: 
-                            metrics = get_anti_tilt_metrics(pid)
+                            metrics = await asyncio.to_thread(get_anti_tilt_metrics, pid)
                             if metrics:
                                 anti_tilt_map[pid] = metrics
                     except Exception:
@@ -1246,11 +1120,7 @@ async def get_league_transactions(
     team_key: Optional[str] = Query(None),
     league_key: Optional[str] = Query(None)
 ):
-    token = await get_valid_token()
-    if not token:
-        token = request.session.get("yahoo_token")
-    if not token:
-        raise HTTPException(status_code=401, detail="No Yahoo Token found.")
+    token = await token_for(request)
 
     async with httpx.AsyncClient(headers={"Authorization": f"Bearer {token['access_token']}"}, params={"format": "json"}) as client:
         try:
@@ -1264,48 +1134,8 @@ async def get_league_transactions(
                      if len(parts) > 0:
                         my_league_key = parts[0]
                 else:
-                    # Fetch game and team to find league
-                    user_games_url = "https://fantasysports.yahooapis.com/fantasy/v2/users;use_login=1/games"
-                    res = await client.get(user_games_url)
-                    res.raise_for_status()
-                    data = res.json()
-                    
-                    games = data['fantasy_content']['users']['0']['user'][1]['games']
-                    mlb_game = None
-                    for i in range(safe_int(games.get('count', 0))):
-                        game_obj = games[str(i)]['game']
-                        # Handle list vs dict structure
-                        if isinstance(game_obj, list): game_data = game_obj[0]
-                        elif isinstance(game_obj, dict) and '0' in game_obj: game_data = game_obj['0']
-                        else: game_data = game_obj
-                        
-                        if game_data.get('code') == 'mlb' and game_data.get('season') == '2026':
-                            mlb_game = game_data
-                            break
-                    
-                    if not mlb_game:
-                        raise HTTPException(status_code=404, detail="No 2026 MLB game found.")
-                    
-                    user_teams_url = f"https://fantasysports.yahooapis.com/fantasy/v2/users;use_login=1/games;game_keys={mlb_game['game_key']}/teams"
-                    res = await client.get(user_teams_url)
-                    res.raise_for_status()
-                    team_list = res.json()['fantasy_content']['users']['0']['user'][1]['games']['0']['game'][1]['teams']
-                    
-                    if safe_int(team_list.get('count', 0)) > 0:
-                        # Safely parse the first team's metadata
-                        team_wrapper = team_list['0']['team']
-                        first_team = {}
-                        if isinstance(team_wrapper, list) and len(team_wrapper) > 0:
-                            first_team = _parse_yahoo_resource(team_wrapper[0])
-                        
-                        my_league_key = first_team.get('league_key')
-                        
-                        # Fallback: Derive league key from team key if missing
-                        if not my_league_key and first_team.get('team_key'):
-                             parts = first_team['team_key'].split('.t.')
-                             if len(parts) > 0:
-                                 my_league_key = parts[0]
-            
+                    my_league_key = yahoo.league_key_of(await yahoo.discover_team_key(client))
+
             if not my_league_key:
                  raise HTTPException(status_code=404, detail="Could not determine league key.")
 
@@ -1364,28 +1194,14 @@ async def get_matchup_details(
     team_key: Optional[str] = Query(None),
     league_key: Optional[str] = Query(None)
 ):
-    token = await get_valid_token()
-    if not token:
-        token = request.session.get("yahoo_token")
-    if not token:
-        raise HTTPException(status_code=401, detail="No Yahoo Token found.")
+    token = await token_for(request)
 
     async with httpx.AsyncClient(headers={"Authorization": f"Bearer {token['access_token']}"}, params={"format": "json"}) as client:
         try:
             # Reuse discovery logic (simplified)
             my_team_key = team_key
             if not my_team_key:
-                # Quick fetch to find team key if not provided
-                user_games_url = "https://fantasysports.yahooapis.com/fantasy/v2/users;use_login=1/games;game_keys=mlb/teams"
-                res = await client.get(user_games_url)
-                res.raise_for_status()
-                data = res.json()
-                try:
-                    team_wrapper = data['fantasy_content']['users']['0']['user'][1]['games']['0']['game'][1]['teams']['0']['team'][0]
-                    my_team = _parse_yahoo_resource(team_wrapper)
-                    my_team_key = my_team['team_key']
-                except (KeyError, IndexError):
-                    raise HTTPException(status_code=404, detail="Could not automatically find your MLB team.")
+                my_team_key = await yahoo.discover_team_key(client)
 
             # Fetch Matchup
             matchup_url = f"https://fantasysports.yahooapis.com/fantasy/v2/team/{my_team_key}/matchups"
@@ -1468,12 +1284,12 @@ async def get_matchup_details(
                 name_to_points = {}
                 
                 # Calculate "Rest of Week/Season" factor early
-                current_day = datetime.datetime.now().weekday() # 0=Mon, 6=Sun
+                current_day = baseball_today().weekday() # 0=Mon, 6=Sun
                 days_remaining = max(1, 7 - current_day)
                 time_factor = days_remaining / 182.0 # Approx season fraction
 
                 try:
-                    projections_df = fetch_2026_projections()
+                    projections_df = fetch_projections()
                     if 'total_points' not in projections_df.columns:
                         projections_df = _calculate_dataframe_points(projections_df)
                     name_to_id = dict(zip(projections_df['name'], projections_df['id']))
@@ -1495,31 +1311,27 @@ async def get_matchup_details(
                                     # Find selected position (starting slot)
                                     current_slot = "BN"
                                     eligible = []
+                                    eps = p_meta.get('eligible_positions')
+                                    if isinstance(eps, list):
+                                        eligible = [e.get('position') for e in eps]
                                     if isinstance(player_wrapper, list):
                                         for item in player_wrapper:
                                             if isinstance(item, dict) and 'selected_position' in item:
                                                 current_slot = item['selected_position'][1].get('position')
-                                            if isinstance(item, dict) and 'eligible_positions' in item:
-                                                # Yahoo format: {'eligible_positions': [{'position': 'C'}, {'position': '1B'}]}
-                                                eps = item['eligible_positions']
-                                                if isinstance(eps, list):
-                                                    eligible = [e.get('position') for e in eps]
-                                                elif isinstance(eps, dict) and 'position' in eps:
-                                                    eligible = [eps['position']]
                                     
                                     p_name = p_meta.get('name', {}).get('full', 'Unknown')
                                     p_points = name_to_points.get(p_name, 0.0) * time_factor
 
                                     players.append({
                                         'name': p_name,
-                                        'team': p_meta.get('editorial_team_abbr', '').upper(),
+                                        'team': normalize_team(p_meta.get('editorial_team_abbr')),
                                         'position': p_meta.get('display_position'),
                                         'headshot': p_meta.get('headshot', {}).get('url'),
                                         'status': p_meta.get('status'),
                                         'current_slot': current_slot,
                                         'eligible_positions': eligible,
                                         'projected_points': p_points,
-                                        'id': name_to_id.get(p_name)
+                                        'id': find_mlb_id(p_name, p_meta.get('editorial_team_abbr')) or name_to_id.get(p_name)
                                     })
                     return players
 
@@ -1567,15 +1379,15 @@ async def get_matchup_details(
                 
                 # --- FETCH DAILY SCHEDULE & MAP TO PLAYERS ---
                 try:
-                    today_str = datetime.datetime.now().strftime('%Y-%m-%d')
-                    sch_url = f"https://statsapi.mlb.com/api/v1/schedule/games/?sportId=1&date={today_str}"
+                    today_str = baseball_today().isoformat()
+                    sch_url = f"https://statsapi.mlb.com/api/v1/schedule/games/?sportId=1&date={today_str}&hydrate=team"
                     sch_res = await client.get(sch_url)
                     if sch_res.status_code == 200:
                         games = sch_res.json().get('dates', [{}])[0].get('games', [])
                         game_map = {}
                         for g in games:
-                            home = g['teams']['home']['team'].get('abbreviation')
-                            away = g['teams']['away']['team'].get('abbreviation')
+                            home = normalize_team(g['teams']['home']['team'].get('abbreviation'))
+                            away = normalize_team(g['teams']['away']['team'].get('abbreviation'))
                             status = g['status']['abstractGameState'] # Preview, Live, Final
                             game_date = g.get('gameDate') # ISO 8601
                             
@@ -1695,7 +1507,7 @@ async def get_mlb_scores():
     """Fetches today's MLB scores."""
     try:
         # Approximate "baseball date". In production this should handle TZs better.
-        today = datetime.datetime.now().strftime('%Y-%m-%d')
+        today = baseball_today().isoformat()
         url = f"https://statsapi.mlb.com/api/v1/schedule/games/?sportId=1&date={today}&hydrate=team"
         
         async with httpx.AsyncClient(timeout=5.0) as client:
@@ -1745,31 +1557,14 @@ async def get_team(request: Request, team_key: Optional[str] = Query(None)):
     """
     Fetches detailed roster information including season stats and projections for the user's team.
     """
-    token = await get_valid_token()
-    if not token:
-        token = request.session.get("yahoo_token")
-    if not token:
-        raise HTTPException(status_code=401, detail="No Yahoo Token found.")
+    token = await token_for(request)
 
     async with httpx.AsyncClient(headers={"Authorization": f"Bearer {token['access_token']}"}, params={"format": "json"}) as client:
         try:
             my_team_key = team_key
             if not my_team_key:
-                # Simplified discovery
-                user_games_url = "https://fantasysports.yahooapis.com/fantasy/v2/users;use_login=1/games;game_keys=mlb/teams"
-                res = await client.get(user_games_url)
-                res.raise_for_status()
-                data = res.json()
-                try:
-                    # Try to find the first team
-                    teams_node = data['fantasy_content']['users']['0']['user'][1]['games']['0']['game'][1]['teams']
-                    if safe_int(teams_node.get('count', 0)) > 0:
-                        team_wrapper = teams_node['0']['team'][0]
-                        my_team = _parse_yahoo_resource(team_wrapper)
-                        my_team_key = my_team['team_key']
-                except (KeyError, IndexError):
-                    pass
-            
+                my_team_key = await yahoo.discover_team_key(client)
+
             if not my_team_key:
                  raise HTTPException(status_code=404, detail="Could not find your team.")
 
@@ -1782,7 +1577,7 @@ async def get_team(request: Request, team_key: Optional[str] = Query(None)):
             roster_wrapper = team_data.get('roster', {}).get('0', {}).get('players', {})
             
             players = []
-            projections_df = fetch_2026_projections()
+            projections_df = fetch_projections()
             
             if isinstance(roster_wrapper, dict) and 'count' in roster_wrapper:
                 for i in range(safe_int(roster_wrapper['count'])):
@@ -1803,16 +1598,25 @@ async def get_team(request: Request, team_key: Optional[str] = Query(None)):
                         
                         # Merge Projections if available
                         if not projections_df.empty:
-                            proj = projections_df[projections_df['name'] == player_obj['name']]
+                            search_name = normalize_name(player_obj['name'])
+                            proj = projections_df[
+                                projections_df['name'].apply(normalize_name) == search_name
+                            ]
+                            
                             if not proj.empty:
                                 for col in ['R', 'HR', 'RBI', 'SB', 'AVG', 'W', 'L', 'SV', 'K', 'ERA', 'WHIP']:
                                     if col in proj.columns: player_obj[f"proj_{col}"] = proj.iloc[0][col]
                         
                         # Add AI Analysis (Anti-Tilt)
                         try:
-                            # Check if we have analysis for this player (Hitters mainly)
-                            metrics = get_anti_tilt_metrics(safe_int(player_obj['id']))
+                            mlb_id = find_mlb_id(player_obj['name'], player_obj['team'])
+                            metrics = await asyncio.to_thread(get_anti_tilt_metrics, mlb_id) if mlb_id else None
                             if metrics:
+                                # CRITICAL: Merge real MLB stats into the top level of the player object
+                                # so the frontend table can find 'HR', 'RBI', etc.
+                                if metrics.get('actual_stats'):
+                                    player_obj.update(metrics['actual_stats'])
+                                    
                                 # Convert Pydantic model to dict if necessary, or use as is if dict
                                 player_obj['analysis'] = metrics.dict() if hasattr(metrics, 'dict') else metrics
                         except Exception:
@@ -1824,3 +1628,4 @@ async def get_team(request: Request, team_key: Optional[str] = Query(None)):
             raise HTTPException(status_code=500, detail=str(e))
 
 app.include_router(router)
+app.include_router(planner_router)

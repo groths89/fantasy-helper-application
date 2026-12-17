@@ -1,9 +1,9 @@
 import React, { useState, useEffect } from 'react';
-import axios from 'axios';
-import { uploadProjections } from '../services/api';
-import { UploadCloud, File as FileIcon, CheckCircle, AlertCircle, Save, RefreshCw } from 'lucide-react';
-
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000';
+import {
+  errorMessage, getAlertStatus, getScoringSettings, saveScoringSettings, sendTestAlert,
+  syncScoringFromYahoo, uploadProjections,
+} from '../services/api';
+import { DownloadCloud, UploadCloud, File as FileIcon, CheckCircle, AlertCircle, Save, RefreshCw } from 'lucide-react';
 
 const ScoringSettingsEditor = () => {
   const [settings, setSettings] = useState(null);
@@ -12,20 +12,11 @@ const ScoringSettingsEditor = () => {
   const [message, setMessage] = useState(null);
 
   useEffect(() => {
-    fetchSettings();
+    getScoringSettings()
+      .then(setSettings)
+      .catch((error) => setMessage({ type: 'error', text: errorMessage(error, 'Failed to load scoring settings.') }))
+      .finally(() => setLoading(false));
   }, []);
-
-  const fetchSettings = async () => {
-    setLoading(true);
-    try {
-      const res = await axios.get(`${API_BASE_URL}/api/v1/settings/scoring`);
-      setSettings(res.data);
-    } catch (err) {
-      console.error("Failed to load scoring settings", err);
-    } finally {
-      setLoading(false);
-    }
-  };
 
   const handleChange = (type, key, val) => {
     setSettings(prev => ({
@@ -37,20 +28,29 @@ const ScoringSettingsEditor = () => {
     }));
   };
 
-  const handleSave = async () => {
+  const submit = async (action, successText, failureText) => {
     setSaving(true);
     setMessage(null);
     try {
-      await axios.post(`${API_BASE_URL}/api/v1/settings/scoring`, settings);
-      setMessage({ type: 'success', text: 'Settings saved! Points will recalculate shortly.' });
-    } catch (err) {
-      setMessage({ type: 'error', text: 'Failed to save settings.' });
+      await action();
+      setMessage({ type: 'success', text: successText });
+    } catch (error) {
+      setMessage({ type: 'error', text: errorMessage(error, failureText) });
     } finally {
       setSaving(false);
     }
   };
 
+  const handleSave = () =>
+    submit(() => saveScoringSettings(settings), 'Scoring saved.', 'Failed to save settings.');
+
+  const handleSync = () =>
+    submit(async () => setSettings(await syncScoringFromYahoo()),
+      "Copied your league's scoring from Yahoo.", 'Could not read scoring from Yahoo.');
+
   if (loading) return <div className="text-center py-4 text-gray-500">Loading settings...</div>;
+
+  if (!settings) return <div className="mt-8 p-3 rounded text-sm bg-red-100 text-red-800">{message?.text}</div>;
 
   const renderInputs = (type, title) => (
     <div className="bg-gray-50 p-4 rounded-lg border border-gray-200">
@@ -76,10 +76,16 @@ const ScoringSettingsEditor = () => {
     <div className="mt-8">
       <div className="flex justify-between items-center mb-4">
         <h2 className="text-xl font-bold text-gray-800">Scoring Settings</h2>
+        <div className="flex gap-2">
+        <button onClick={handleSync} disabled={saving} className="flex items-center gap-2 px-4 py-2 rounded font-bold transition-colors disabled:opacity-50">
+          <DownloadCloud size={16} />
+          Copy from Yahoo
+        </button>
         <button onClick={handleSave} disabled={saving} className="flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded font-bold transition-colors disabled:opacity-50">
           {saving ? <RefreshCw size={16} className="animate-spin" /> : <Save size={16} />}
           Save Changes
         </button>
+        </div>
       </div>
       {message && (
         <div className={`mb-4 p-3 rounded text-sm ${message.type === 'success' ? 'bg-green-100 text-green-800' : 'bg-red-100 text-red-800'}`}>
@@ -90,6 +96,37 @@ const ScoringSettingsEditor = () => {
         {renderInputs('hitter', 'Batter Points')}
         {renderInputs('pitcher', 'Pitcher Points')}
       </div>
+    </div>
+  );
+};
+
+const AlertSettings = () => {
+  const [status, setStatus] = useState(null);
+  const [message, setMessage] = useState('');
+
+  useEffect(() => {
+    getAlertStatus().then(setStatus).catch(() => setMessage('Could not load alert status.'));
+  }, []);
+
+  const handleTest = async () => {
+    try {
+      setMessage((await sendTestAlert()).message);
+    } catch (error) {
+      setMessage(errorMessage(error, 'Could not send the test alert.'));
+    }
+  };
+
+  return (
+    <div>
+      <h2 className="text-xl font-bold text-gray-800 mb-2">Lineup Alerts</h2>
+      <p className="text-sm text-gray-600 mb-4">
+        {!status ? 'Checking…'
+          : !status.configured ? 'Off. Set NTFY_URL or DISCORD_WEBHOOK_URL on the server to get alerts on your phone.'
+          : status.check_minutes ? `On. Your lineup is checked every ${status.check_minutes} minutes from 10 AM to 11 PM Eastern.`
+          : 'Connected, but scheduled checks are off. Set LINEUP_CHECK_MINUTES on the server.'}
+      </p>
+      {status?.configured && <button onClick={handleTest} className="text-sm">Send test alert</button>}
+      {message && <p className="mt-3 text-sm text-gray-700" role="status">{message}</p>}
     </div>
   );
 };
@@ -187,6 +224,8 @@ const Settings = () => {
           </div>
           <div className="border-t border-gray-200 my-8" />
           <ScoringSettingsEditor />
+          <div className="border-t border-gray-200 my-8" />
+          <AlertSettings />
         </div>
       </div>
     </main>

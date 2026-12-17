@@ -2,7 +2,8 @@ import json
 import os
 import logging
 import pandas as pd
-from app.engine.projections import fetch_2026_projections
+from app.engine.projections import fetch_projections
+from app.mlb_data import normalize_team
 
 # Logger configuration will be inherited from main.py
 logger = logging.getLogger(__name__)
@@ -31,10 +32,12 @@ def get_matchup_settings():
     }
     
     try:
-        df = fetch_2026_projections()
+        df = fetch_projections()
         if df.empty:
             _settings_cache = defaults
             return _settings_cache
+
+        df['team'] = df['team'].map(normalize_team)  # same codes as the schedule
 
         # --- Calculate ACES ---
         # Filter for starting pitchers with a significant projected workload
@@ -44,11 +47,11 @@ def get_matchup_settings():
         aces = set()
         if not pitchers_df.empty:
             ace_era_threshold = pitchers_df[pitchers_df['ERA'] > 0]['ERA'].quantile(0.15)
-            ace_so_threshold = pitchers_df['SO'].quantile(0.80)
+            ace_so_threshold = pitchers_df['K'].quantile(0.80)
             
             aces_df = pitchers_df[
                 (pitchers_df['ERA'] > 0) & (pitchers_df['ERA'] <= ace_era_threshold) & 
-                (pitchers_df['SO'] >= ace_so_threshold)
+                (pitchers_df['K'] >= ace_so_threshold)
             ]
             aces = set(aces_df['name'])
 

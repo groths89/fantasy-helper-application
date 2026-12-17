@@ -1,8 +1,15 @@
 import json
 import os
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SETTINGS_FILE = os.path.join(BASE_DIR, 'data', 'scoring_settings.json')
+from app.config import BUNDLED_DATA_DIR, data_file, state_path
+
+# Roster spots per team, used to work out replacement level for VORP
+STARTERS_PER_TEAM = {'C': 1, '1B': 1, '2B': 1, '3B': 1, 'SS': 1, 'OF': 3, 'SP': 5, 'RP': 2}
+
+def primary_position(position):
+    """First listed position, with LF/CF/RF folded into OF."""
+    first = str(position).split(',')[0].strip()
+    return 'OF' if first in ('LF', 'CF', 'RF') else first
 
 class PointsEngine:
     def __init__(self):
@@ -17,9 +24,10 @@ class PointsEngine:
             'IP': 1.0, 'W': 3.0, 'L': -3.0, 'SV': 3.0, 'HLD': 2.0, 'ER': -0.5, 'K': 0.25, 'QS': 2.0, 'CG': 3.0, 'SHO': 4.0, 'BSV': -3.0, 'NH': 3.0, 'PG': 4.0
         }
 
-        if os.path.exists(SETTINGS_FILE):
+        settings_file = data_file('scoring_settings.json')
+        if os.path.exists(settings_file):
             try:
-                with open(SETTINGS_FILE, 'r') as f:
+                with open(settings_file, 'r') as f:
                     data = json.load(f)
                     if 'hitter' in data:
                         self.hitter_weights.update(data['hitter'])
@@ -28,9 +36,23 @@ class PointsEngine:
             except Exception as e:
                 print(f"Error loading scoring settings: {e}")
 
+    def save_settings(self, settings):
+        """Persists new weights and applies them immediately."""
+        with open(state_path('scoring_settings.json', BUNDLED_DATA_DIR), 'w') as f:
+            json.dump(settings, f, indent=2)
+        self.load_settings()
+
+    def apply_league_scoring(self, scoring):
+        """Replaces the weights with a league's; stats it doesn't score become 0."""
+        self.save_settings({
+            'hitter': {**dict.fromkeys(self.hitter_weights, 0.0), **scoring['hitter']},
+            'pitcher': {**dict.fromkeys(self.pitcher_weights, 0.0), **scoring['pitcher']},
+        })
+
     def calculate_hitter_points(self, proj):
         """Calculates total projected points for a hitter"""
         score = (
+            proj.get('H', 0) * self.hitter_weights.get('H', 0) +
             proj.get('1B', 0) * self.hitter_weights.get('1B', 0) + 
             proj.get('2B', 0) * self.hitter_weights.get('2B', 0) + 
             proj.get('3B', 0) * self.hitter_weights.get('3B', 0) + 
@@ -54,6 +76,7 @@ class PointsEngine:
         
         score = (
             ip * self.pitcher_weights.get('IP', 0) +
+            ip * 3 * self.pitcher_weights.get('OUT', 0) +
             proj.get('W', 0) * self.pitcher_weights.get('W', 0) +
             proj.get('L', 0) * self.pitcher_weights.get('L', 0) +
             proj.get('SV', 0) * self.pitcher_weights.get('SV', 0) +
@@ -67,25 +90,25 @@ class PointsEngine:
             proj.get('NH', 0) * self.pitcher_weights.get('NH', 0) +
             proj.get('PG', 0) * self.pitcher_weights.get('PG', 0) +
             proj.get('H_allowed', 0) * self.pitcher_weights.get('H_allowed', 0) +
-            proj.get('BB_allowed', 0) * self.pitcher_weights.get('BB_allowed', 0)
+            proj.get('BB_allowed', 0) * self.pitcher_weights.get('BB_allowed', 0) +
+            proj.get('HR_allowed', 0) * self.pitcher_weights.get('HR_allowed', 0)
         )
         return round(score, 1)
 
-    def calculate_vorp(self, player_points, position):
-        # Replacement levels for a 12-team points league (estimated)
-        # These are estimated based on typical player point totals. A positive
-        # VORP means a player is better than a typical waiver-wire pickup.
-        replacement_levels = {
-            'C': 240, 
-            '1B': 310, 
-            '2B': 285, 
-            '3B': 290, 
-            'SS': 300, 
-            'OF': 280, 
-            'SP': 180, 
-            'RP': 110
-        }
-        # Use the player's first listed position to determine replacement level.
-        primary_pos = position.split(',')[0]
-        base = replacement_levels.get(primary_pos, 260) # Default for UTIL or unexpected positions
+    def replacement_levels(self, df, num_teams):
+        """Points of the best player left at each position once every team has starters."""
+        positions = df['position'].map(primary_position)
+        levels = {}
+        for pos, per_team in STARTERS_PER_TEAM.items():
+            pool = df.loc[positions == pos, 'total_points'].nlargest(per_team * num_teams + 1)
+            if not pool.empty:
+                levels[pos] = float(pool.iloc[-1])
+        return levels
+
+    def calculate_vorp(self, player_points, position, levels):
+        # DH-only and unlisted players are judged against the deepest hitting pool.
+        base = levels.get(primary_position(position), levels.get('OF', 0.0))
         return round(player_points - base, 1)
+
+
+points_engine = PointsEngine()

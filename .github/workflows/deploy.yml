@@ -1,10 +1,27 @@
-name: Build and Deploy
+name: Test, Build and Deploy
 on:
   push:
     branches: [ main ]
+  pull_request:
+  workflow_dispatch:
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r backend/requirements.txt pytest
+      - run: python -m pytest -q tests
+        working-directory: backend
+
   build-and-push:
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -17,40 +34,44 @@ jobs:
 
       - name: Build and Push Images
         run: |
-          # Build Frontend
           docker build \
-            --build-arg VITE_API_BASE_URL=https://api.gregsfantasyhelper.solutions \
             -t ghcr.io/${{ github.repository_owner }}/fantasy-helper-application-ui:latest ./frontend
           docker push ghcr.io/${{ github.repository_owner }}/fantasy-helper-application-ui:latest
-          
-          # Build Backend
+
           docker build \
             -t ghcr.io/${{ github.repository_owner }}/fantasy-helper-application-api:latest \
             -f backend/Dockerfile .
           docker push ghcr.io/${{ github.repository_owner }}/fantasy-helper-application-api:latest
+
   deploy:
     needs: build-and-push
+    # Off until the Linode is ready: set the repository variable DEPLOY_ENABLED to "true"
+    if: vars.DEPLOY_ENABLED == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-      - name: Copy docker-compose.yml to Lightsail
+      - uses: actions/checkout@v4
+      - name: Copy configuration to Linode
         uses: appleboy/scp-action@v0.1.7
         with:
-          host: ${{ secrets.LIGHTSAIL_IP }}
-          username: ec2-user
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
-          source: "docker-compose.yml"
-          target: "~/docker/fantasy-helper-application/"
-      - name: SSH into Lightsail and Deploy
+          host: ${{ secrets.LINODE_IP }}
+          username: deploy
+          key: ${{ secrets.LINODE_SSH_KEY }}
+          source: "docker-compose.yml,Caddyfile"
+          target: "~/fantasy-helper/"
+      - name: Pull images and restart
         uses: appleboy/ssh-action@v1.0.3
         with:
-          host: ${{ secrets.LIGHTSAIL_IP }}
-          username: ec2-user
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          host: ${{ secrets.LINODE_IP }}
+          username: deploy
+          key: ${{ secrets.LINODE_SSH_KEY }}
           script: |
-            cd ~/docker/fantasy-helper-application
+            set -e
+            cd ~/fantasy-helper
             echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
             docker compose pull
             docker compose up -d --remove-orphans
+            docker compose restart caddy
             docker image prune -f

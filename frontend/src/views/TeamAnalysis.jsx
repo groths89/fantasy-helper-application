@@ -3,8 +3,8 @@ import axios from 'axios';
 import { User, Activity, Zap, TrendingUp, Lightbulb, AlertTriangle, CheckCircle } from 'lucide-react';
 import TeamBalanceRadar from '../components/TeamBalanceRadar';
 import AnalyzePlayerModal from '../components/AnalyzePlayerModal';
+import { API_ORIGIN as API_BASE_URL } from '../config';
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000';
 
 const LuckIndicator = ({ analysis }) => {
   if (!analysis) return null;
@@ -16,11 +16,15 @@ const LuckIndicator = ({ analysis }) => {
   if (patience_score >= 60) { color = "bg-green-500"; textColor = "text-green-700"; }
   else if (patience_score <= 40) { color = "bg-red-500"; textColor = "text-red-700"; }
 
+  const isInsufficient = recommendation === "Insufficient Data" || recommendation === "ID Not Found" || !recommendation;
+
   return (
     <div className="w-36">
         <div className="flex justify-between text-[10px] font-bold uppercase mb-1 items-center">
-            <span className={textColor}>{recommendation}</span>
-            <span className="text-gray-400 text-[9px]">{patience_score}/100</span>
+            <span className={isInsufficient ? "text-red-400 font-medium" : textColor}>
+                {isInsufficient ? "ID Mismatch / Missing" : recommendation}
+            </span>
+            <span className="text-gray-500 text-[9px] font-mono">{patience_score}/100</span>
         </div>
         <div className="w-full bg-gray-200 rounded-full h-1.5 mb-1">
             <div className={`${color} h-1.5 rounded-full transition-all duration-500`} style={{ width: `${patience_score}%` }}></div>
@@ -109,8 +113,11 @@ export default function TeamAnalysis() {
 
     // High Patience Score (>60) means Unlucky -> Buy
     // Low Patience Score (<40) means Lucky -> Sell
-    const buys = analyzed.filter(p => p.analysis.patience_score >= 60).sort((a,b) => b.analysis.patience_score - a.analysis.patience_score);
-    const sells = analyzed.filter(p => p.analysis.patience_score <= 40);
+    const buys = analyzed.filter(p => 
+        p.analysis.patience_score >= 60 && p.analysis.recommendation !== "Insufficient Data"
+    ).sort((a,b) => b.analysis.patience_score - a.analysis.patience_score);
+    
+    const sells = analyzed.filter(p => p.analysis.patience_score <= 40 && p.analysis.recommendation !== "Insufficient Data");
     const topBuy = buys[0];
 
     return (
@@ -134,10 +141,12 @@ export default function TeamAnalysis() {
 
   const StatCell = ({ label, val, proj }) => (
     <td className="px-4 py-3 text-center">
-      <div className="text-sm font-bold text-gray-800">{val !== undefined ? val : '-'}</div>
-      {proj !== undefined && (
+      <div className="text-sm font-bold text-gray-800">
+        {val !== undefined && val !== null ? (typeof val === 'number' ? val.toLocaleString(undefined, { maximumFractionDigits: 3 }) : val) : '-'}
+      </div>
+      {(proj !== undefined && proj !== null) && (
         <div className="text-[10px] text-gray-400" title={`Projected `}>
-          Proj: {typeof proj === 'number' ? proj.toFixed(label === 'AVG' || label === 'ERA' || label === 'WHIP' ? 2 : 0) : proj}
+          Proj: {typeof proj === 'number' ? proj.toFixed(label === 'AVG' || label === 'ERA' || label === 'WHIP' ? 3 : 0) : proj}
         </div>
       )}
     </td>
@@ -191,7 +200,12 @@ export default function TeamAnalysis() {
                   </div>
                 </td>
                 {stats.map(s => (
-                    <StatCell key={s} label={s} val={p[s]} proj={p[`proj_`]} />
+                    <StatCell 
+                        key={s} 
+                        label={s} 
+                        val={p[s] ?? p[s.toLowerCase()]} 
+                        proj={p[`proj_${s}`] ?? p[`proj_${s.toLowerCase()}`]} 
+                    />
                 ))}
                 <td className="px-4 py-3 text-center">
                     {p.analysis ? (

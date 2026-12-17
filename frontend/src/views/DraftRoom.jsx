@@ -9,6 +9,7 @@ import AIRecommendations from '../components/AIRecommendations';
 import DraftLog from '../components/DraftLog';
 import AntiTiltModal from '../components/AntiTiltModal';
 import { Swords, Info, Search, ChevronDown, RefreshCw } from 'lucide-react';
+import { API_ORIGIN as API_BASE_URL } from '../config';
 
 const ROSTER_SETTINGS = {
   C: 1,
@@ -24,7 +25,6 @@ const ROSTER_SETTINGS = {
   Bench: 6,
 };
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000';
 
 const DraftRoom = () => {
   const [players, setPlayers] = useState([]);
@@ -291,7 +291,7 @@ const DraftRoom = () => {
         {/* Main: Draft Board */}
         <div className="lg:col-span-8 bg-white p-6 rounded-lg border border-gray-200 shadow-sm overflow-hidden">
           <div className="flex justify-between items-center mb-6">
-            <h1 className="text-2xl font-black tracking-tight text-gray-800">2026 WAR ROOM</h1>
+            <h1 className="text-2xl font-black tracking-tight text-gray-800">DRAFT WAR ROOM</h1>
             <button 
                 onClick={() => setIsLiveSync(!isLiveSync)}
                 className={`flex items-center gap-2 px-3 py-1.5 rounded text-sm font-bold border transition-colors ${isLiveSync ? 'bg-green-50 text-green-700 border-green-200' : 'bg-gray-50 text-gray-600 border-gray-200 hover:bg-gray-100'}`}

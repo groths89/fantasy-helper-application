@@ -1,0 +1,18 @@
+# Caddy obtains and renews the HTTPS certificate by itself.
+# The site and API share one hostname, so the login cookie stays on it.
+fantasy-helper.gregorypaulrothstein.dev {
+	encode gzip
+
+	@api path /api/* /auth/* /bot/*
+	handle @api {
+		reverse_proxy backend:8000
+	}
+	handle {
+		reverse_proxy frontend:80
+	}
+}
+
+# Alert server that the ntfy phone app connects to
+ntfy.gregorypaulrothstein.dev {
+	reverse_proxy ntfy:80
+}

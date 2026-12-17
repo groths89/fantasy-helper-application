@@ -1,46 +1,59 @@
 services:
-  # --- FastAPI Backend ---
+  # --- HTTPS entry point (replaces Nginx Proxy Manager) ---
+  caddy:
+    image: caddy:2-alpine
+    container_name: fantasy_helper_app_proxy
+    restart: always
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    depends_on:
+      - frontend
+      - backend
+
+  # --- FastAPI backend, which also runs the scheduled lineup checks ---
   backend:
-    # Build on GitHub, Pull on Lightsail
     image: ghcr.io/groths89/fantasy-helper-application-api:latest
     container_name: fantasy_helper_app_api
-    volumes:
-      - ./data:/app/data
-      - ./bot_logs.jsonl:/app/bot_logs.jsonl
-      - ./automation:/app/automation
     restart: always
     env_file: .env
-    depends_on:
-      - redis
     environment:
-      # Tell FastAPI where to find Redis within the Docker network
-      - REDIS_URL=redis://redis:6379/0
-    networks:
-      - gateway_network
+      - STATE_DIR=/app/state
+    volumes:
+      # Yahoo token, scoring settings, uploaded projections and logs
+      - ./state:/app/state
 
-  # --- React Frontend ---
+  # --- React frontend ---
   frontend:
-    # Use the pre-built image from GitHub instead of building locally
     image: ghcr.io/groths89/fantasy-helper-application-ui:latest
     container_name: fantasy_helper_app_ui
     restart: always
-    networks:
-      - gateway_network
+    depends_on:
+      - backend
 
-  # --- Persistence Layer ---
-  redis:
-    image: redis:alpine
-    container_name: fantasy_helper_app_cache
+  # --- ntfy: sends lineup alerts to your phone ---
+  ntfy:
+    image: binwiederhier/ntfy:v2.38.4
+    container_name: fantasy_helper_app_ntfy
     restart: always
-    command: redis-server --save 60 1
+    command: serve
+    environment:
+      - NTFY_BASE_URL=https://ntfy.gregorypaulrothstein.dev
+      - NTFY_BEHIND_PROXY=true
+      - NTFY_CACHE_FILE=/var/lib/ntfy/cache.db
+      # Private: nobody can read or send without a login
+      - NTFY_AUTH_FILE=/var/lib/ntfy/auth.db
+      - NTFY_AUTH_DEFAULT_ACCESS=deny-all
+      - NTFY_WEB_ROOT=disable
+      # iPhones only get prompt alerts via ntfy.sh. It receives a message ID and a
+      # hash of the topic address, never the alert text.
+      - NTFY_UPSTREAM_BASE_URL=https://ntfy.sh
     volumes:
-      - redis_data:/data
-    networks:
-      - gateway_network
-
-networks:
-  gateway_network:
-    external: true
+      - ntfy_data:/var/lib/ntfy
 
 volumes:
-  redis_data:
+  ntfy_data:
+  caddy_data:

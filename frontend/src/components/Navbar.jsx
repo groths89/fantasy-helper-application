@@ -1,11 +1,31 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, NavLink } from 'react-router-dom';
 import { Settings, User, ChevronDown, Trophy, LogOut } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { API_ORIGIN as API_BASE_URL } from '../config';
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000';
 const authPath = import.meta.env.PROD ? '/auth/yahoo' : '/auth/yahoo/mock';
 const authUrl = `${API_BASE_URL}${authPath}`;
+
+const LINKS = [
+  ['/dashboard', 'Dashboard'],
+  ['/planner', 'Planner'],
+  ['/matchup', 'Matchup'],
+  ['/team', 'My Team'],
+  ['/transactions', 'Transactions'],
+  ['/draft', 'Draft'],
+];
+
+const NavLinks = () => LINKS.map(([to, label]) => (
+  <NavLink
+    key={to}
+    to={to}
+    className={({ isActive }) =>
+      `whitespace-nowrap transition-colors hover:text-white ${isActive ? 'text-white font-bold' : ''}`}
+  >
+    {label}
+  </NavLink>
+));
 
 const Navbar = () => {
   const { isConnected, isLoading, logout } = useAuth();
@@ -39,12 +59,7 @@ const Navbar = () => {
               <span>FANTASY<span className="text-primary-400">HELPER</span></span>
             </Link>
             <div className="hidden md:flex space-x-6 text-sm font-medium text-gray-300 h-full items-center">
-              {isConnected && (
-                <>
-                  <Link to="/" className="hover:text-white transition-colors">Daily Dashboard</Link>
-                  <Link to="/draft" className="hover:text-white transition-colors">Draft War Room</Link>
-                </>
-              )}
+              {isConnected && <NavLinks />}
             </div>
           </div>
           <div className="flex items-center gap-4 text-gray-300">
@@ -89,6 +104,11 @@ const Navbar = () => {
             )}
           </div>
         </div>
+        {isConnected && (
+          <div className="flex md:hidden gap-5 overflow-x-auto pb-2 text-sm font-medium text-gray-300">
+            <NavLinks />
+          </div>
+        )}
       </div>
     </nav>
   );

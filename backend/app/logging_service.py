@@ -1,18 +1,18 @@
-# /Users/gregoryrothstein/Code/fantasy-baseball-helper-app/backend/app/logging_service.py
 import json
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List, Dict, Optional
 
-# Logs will be stored in 'backend/bot_logs.jsonl' relative to this file
-LOG_FILE = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', 'bot_logs.jsonl'))
+from app.config import state_path
+
+LOG_FILE = state_path('bot_logs.jsonl', os.path.join(os.path.dirname(__file__), '..', '..'))
 
 def log_bot_event(level: str, message: str, details: Optional[dict] = None):
     """
     Appends a log entry to the log file.
     """
     entry = {
-        "timestamp": datetime.now().isoformat(),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
         "level": level,
         "message": message,
         "details": details or {}

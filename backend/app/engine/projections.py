@@ -1,17 +1,40 @@
 import pandas as pd
 import os
 
+from app.config import data_file
+from app.mlb_data import find_mlb_id
 
-def fetch_2026_projections():
+_cache = {}
+
+
+def fetch_projections():
+  """Projections with real MLB IDs attached, re-read whenever a CSV changes."""
+  paths = [data_file('hitter_projections.csv'), data_file('pitcher_projections.csv')]
+  key = tuple((p, os.path.getmtime(p) if os.path.exists(p) else 0) for p in paths)
+  if _cache.get('key') != key:
+    df = _load_projections(*paths)
+    ids = [find_mlb_id(n, t) for n, t in zip(df['name'], df['team'])] if 'team' in df.columns else []
+    resolved = any(ids)
+    if resolved:
+      # Unknown players and repeats keep a small placeholder ID: the UI needs
+      # every ID to be unique, and real MLB IDs are all above 10000.
+      seen = set()
+      for i, (mlb_id, fallback) in enumerate(zip(ids, df['id'])):
+        ids[i] = int(fallback) if not mlb_id or mlb_id in seen else mlb_id
+        seen.add(ids[i])
+      df['id'] = ids
+    if not resolved:
+      return df  # MLB lookup unavailable: don't cache, try again next time
+    _cache.update(key=key, df=df)
+  return _cache['df'].copy()
+
+
+def _load_projections(hitter_path, pitcher_path):
   """
-  Loads 2026 projected hitting and pitching stats from local CSV files,
+  Loads projected hitting and pitching stats from local CSV files,
   merges them, and cleans the data.
   """
   try:
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    hitter_path = os.path.join(base_dir, '..', 'data', 'hitter_projections.csv')
-    pitcher_path = os.path.join(base_dir, '..', 'data', 'pitcher_projections.csv')
-
     if not os.path.exists(hitter_path) or not os.path.exists(pitcher_path):
         raise FileNotFoundError("Hitter or pitcher projection file not found.")
 
@@ -50,8 +73,11 @@ def fetch_2026_projections():
     # Drop rows that may have been created from empty lines in the CSV files
     df.dropna(subset=['name'], inplace=True)
 
-    # Create a unique ID. Using index is a safe bet.
-    df['id'] = df.index
+    # Prioritize MLB ID column if available, otherwise fallback to index
+    if 'mlbid' in df.columns:
+        df['id'] = df['mlbid'].fillna(df.index.to_series())
+    else:
+        df['id'] = df.index
 
     # Coalesce team and position info from both files
     if 'team_h' in df.columns and 'team_p' in df.columns:
@@ -83,7 +109,7 @@ def fetch_2026_projections():
     stat_cols = [
         'AB', 'R', 'H', '1B', '2B', '3B', 'HR', 'RBI', 'SB', 'BB', 'HBP', 'AVG', # Hitting
         'W', 'L', 'SV', 'HLD', 'BSV', 'IP', 'ERA', 'WHIP', 'ER', 'CG', 'SHO', 'K', # Pitching (K is pitcher strikeouts)
-        'H_allowed', 'BB_allowed',
+        'H_allowed', 'BB_allowed', 'HR_allowed', 'G', 'GS', 'QS',
         'SO' # Shared
     ]
     for col in stat_cols:

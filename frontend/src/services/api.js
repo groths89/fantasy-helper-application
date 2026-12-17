@@ -1,8 +1,7 @@
 import axios from 'axios';
+import { API_ORIGIN } from '../config';
 
-const API_BASE_URL = window.location.hostname === 'localhost' 
-  ? 'http://localhost:8000/api/v1' 
-  : 'https://api.gregsfantasyhelper.solutions/api/v1';
+const API_BASE_URL = `${API_ORIGIN}/api/v1`;
 
 const apiClient = axios.create({
   baseURL: API_BASE_URL,
@@ -55,16 +54,31 @@ export const uploadProjections = async (file, playerType) => {
 export const getAntiTiltMetrics = async (playerId) => {
   try {
     const response = await apiClient.get(`/players/${playerId}/anti-tilt`);
-    return response.data;
+    const data = response.data;
+    
+    // Normalize keys to ensure the frontend component always finds the stats
+    return {
+      ...data,
+      xwOBA: data.xwOBA ?? data.xwoba ?? 0,
+      wOBA: data.wOBA ?? data.woba ?? 0,
+      xBA: data.xBA ?? data.xba ?? 0,
+      avg: data.avg ?? 0,
+      luck_delta: data.luck_delta ?? 0,
+      patience_score: data.patience_score ?? 50,
+      recommendation: data.recommendation || 'HOLD'
+    };
   } catch (error) {
     console.error(`Error fetching anti-tilt metrics for player ${playerId}:`, error);
-    // Return a specific object for 404s so the UI can handle it gracefully
     if (error.response && error.response.status === 404) {
       return {
         player_id: playerId,
-        patience_score: 0,
+        xwOBA: 0,
+        wOBA: 0,
+        xBA: 0,
+        avg: 0,
+        patience_score: 50,
         luck_delta: 0.0,
-        recommendation: 'Statcast data not available for this player (404).'
+        recommendation: 'Insufficient Data'
       };
     }
     throw error;
@@ -121,3 +135,33 @@ export const getMLBScores = async () => {
     return [];
   }
 };
+
+// --- Weekly planner, alerts and settings ---
+
+export const getPlan = async () => (await apiClient.get('/planner')).data;
+
+export const getWaivers = async () => (await apiClient.get('/planner/waivers')).data;
+
+export const getScoringSettings = async () => (await apiClient.get('/settings/scoring')).data;
+
+export const saveScoringSettings = async (settings) =>
+  (await apiClient.post('/settings/scoring', settings)).data;
+
+export const syncScoringFromYahoo = async () => (await apiClient.post('/settings/scoring/sync')).data;
+
+export const getAlertStatus = async () => (await apiClient.get('/alerts')).data;
+
+export const sendTestAlert = async () => (await apiClient.post('/alerts/test')).data;
+
+// The checker's routes sit at the API root, outside /api/v1
+const botRoute = (path) => ({ baseURL: API_ORIGIN, url: path });
+
+export const getBotLogs = async (limit = 50) =>
+  (await apiClient.request({ ...botRoute('/bot/logs'), params: { limit } })).data;
+
+export const runLineupCheck = async () =>
+  (await apiClient.request({ ...botRoute('/bot/run'), method: 'post' })).data;
+
+// The server's own explanation when there is one, otherwise the fallback
+export const errorMessage = (error, fallback) =>
+  typeof error.response?.data?.detail === 'string' ? error.response.data.detail : fallback;

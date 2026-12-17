@@ -1,8 +1,8 @@
 import React from 'react';
 import { Link } from 'react-router-dom';
 import { Trophy, BarChart, Zap } from 'lucide-react';
+import { API_ORIGIN as API_BASE_URL } from '../config';
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000';
 const authPath = import.meta.env.PROD ? '/auth/yahoo' : '/auth/yahoo/mock';
 const authUrl = `${API_BASE_URL}${authPath}`;
 

@@ -1,2 +1,12 @@
-# ENV File
+# Secrets and runtime state
 .env
+/state/
+/backend/state/
+/automation/token.json
+/automation/owner.json
+bot_logs.jsonl
+
+# Misc
+.DS_Store
+__pycache__/
+.pytest_cache/
