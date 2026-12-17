@@ -502,7 +502,12 @@ async def yahoo_callback(request: Request, code: str = None, error: str = None, 
 
     # 2. Only the owner's account may use this install
     async with httpx.AsyncClient(headers={"Authorization": f"Bearer {token['access_token']}"}, params={"format": "json"}) as client:
-        guid = await yahoo.fetch_guid(client)
+        try:
+            guid = await yahoo.fetch_guid(client)
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code == 403:
+                raise HTTPException(status_code=403, detail=yahoo.NO_FANTASY_ACCESS)
+            raise HTTPException(status_code=502, detail="Yahoo returned an error. Try signing in again shortly.")
     if not claim_owner(guid):
         raise HTTPException(status_code=403, detail="This app is linked to a different Yahoo account.")
 

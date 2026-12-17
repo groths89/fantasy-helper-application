@@ -110,7 +110,9 @@ async def _yahoo_errors(coro):
         raise HTTPException(status_code=404, detail=str(e))
     except httpx.HTTPStatusError as e:
         code = e.response.status_code
-        if code in (401, 403):
+        if code == 403:
+            raise HTTPException(status_code=403, detail=yahoo.NO_FANTASY_ACCESS)
+        if code == 401:
             raise HTTPException(status_code=401, detail="Yahoo refused access. Please sign in again.")
         raise HTTPException(status_code=502, detail=f"Yahoo returned an error ({code}). Try again shortly.")
     except httpx.HTTPError:

@@ -4,10 +4,20 @@ Yahoo does not grant write access to third-party apps, so nothing here changes
 a roster: the app works out the moves and you make them in Yahoo.
 """
 import asyncio
+import logging
 
 from app.mlb_data import normalize_team
 
+logger = logging.getLogger(__name__)
+
 BASE = "https://fantasysports.yahooapis.com/fantasy/v2"
+
+
+# A 403 (unlike a 401) is about the app's permissions, so signing in again won't help.
+NO_FANTASY_ACCESS = (
+    "Yahoo is not letting this app read fantasy data. Check that the Yahoo developer app has "
+    "Fantasy Sports (Read) permission and that Yahoo has approved its API access."
+)
 
 
 class YahooDataError(Exception):
@@ -35,6 +45,8 @@ def numbered(collection):
 
 async def _get(client, path):
     res = await client.get(f"{BASE}/{path}")
+    if res.is_error:
+        logger.error("Yahoo returned %s for %s: %s", res.status_code, path, res.text[:500])
     res.raise_for_status()
     return res.json()["fantasy_content"]
 

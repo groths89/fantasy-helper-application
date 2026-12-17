@@ -117,3 +117,25 @@ def test_ntfy_alert_sends_token(monkeypatch):
     assert str(seen[0].url) == "http://ntfy/lineup"
     assert seen[0].headers["authorization"] == "Bearer tk_test"
     assert seen[0].content == b"Body"
+
+
+def test_sign_in_explains_missing_fantasy_permission(monkeypatch):
+    import httpx
+    from urllib.parse import parse_qs, urlparse
+    from fastapi.testclient import TestClient
+    from app import main
+
+    async def token(**kw):
+        return {"access_token": "t"}
+
+    async def refused(client):
+        request = httpx.Request("GET", "https://yahoo.invalid")
+        raise httpx.HTTPStatusError("no", request=request, response=httpx.Response(403, request=request))
+
+    monkeypatch.setattr(main.yahoo_client, "get_access_token", token)
+    monkeypatch.setattr(main.yahoo, "fetch_guid", refused)
+    browser = TestClient(main.app)
+    location = browser.get("/auth/yahoo", follow_redirects=False).headers["location"]
+    state = parse_qs(urlparse(location).query)["state"][0]
+    res = browser.get("/auth/yahoo/callback", params={"code": "c", "state": state}, follow_redirects=False)
+    assert res.status_code == 403 and "Fantasy Sports (Read)" in res.json()["detail"]
